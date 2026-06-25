@@ -64,7 +64,13 @@ target_compile_features(NeuralAmpModelerClap PRIVATE cxx_std_20)
 target_include_directories(NeuralAmpModelerClap PRIVATE
   src
   "${clap_SOURCE_DIR}/include"
+  "${nam_core_SOURCE_DIR}"
+  "${nam_core_SOURCE_DIR}/NAM"
+  "${nam_core_SOURCE_DIR}/Dependencies/nlohmann"
+  "${nam_core_SOURCE_DIR}/Dependencies/eigen"
 )
+find_package(Threads REQUIRED)
+target_link_libraries(NeuralAmpModelerClap PRIVATE Threads::Threads)
 set_target_properties(NeuralAmpModelerClap PROPERTIES
   OUTPUT_NAME NeuralAmpModelerClap
   PREFIX ""
