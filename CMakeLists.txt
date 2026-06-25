@@ -12,6 +12,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(NAM_CLAP_REQUIRE_GUI "Require the model-selection GUI to be built" ON)
+
 set(CLAP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
   clap
@@ -77,10 +79,16 @@ target_include_directories(NeuralAmpModelerClap PRIVATE
 find_package(Threads REQUIRED)
 target_link_libraries(NeuralAmpModelerClap PRIVATE Threads::Threads)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  find_package(X11 QUIET)
+  if(NAM_CLAP_REQUIRE_GUI)
+    find_package(X11 REQUIRED)
+  else()
+    find_package(X11 QUIET)
+  endif()
   if(X11_FOUND)
     target_compile_definitions(NeuralAmpModelerClap PRIVATE NAM_CLAP_ENABLE_X11_GUI)
     target_link_libraries(NeuralAmpModelerClap PRIVATE X11::X11)
+  elseif(NAM_CLAP_REQUIRE_GUI)
+    message(FATAL_ERROR "The model-selection GUI requires X11 development files on Linux. Install libx11-dev or configure with -DNAM_CLAP_REQUIRE_GUI=OFF for a headless build.")
   endif()
 endif()
 set_target_properties(NeuralAmpModelerClap PROPERTIES
