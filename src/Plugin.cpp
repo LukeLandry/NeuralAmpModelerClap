@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -18,11 +20,17 @@
 #include <vector>
 
 #include <clap/ext/audio-ports.h>
+#include <clap/ext/gui.h>
 #include <clap/ext/state.h>
 #include <clap/process.h>
 
 #include <NAM/dsp.h>
 #include <NAM/get_dsp.h>
+
+#if defined(NAM_CLAP_ENABLE_X11_GUI)
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#endif
 
 namespace nam_clap
 {
@@ -34,6 +42,8 @@ constexpr const char* kPluginId = "com.lukelandry.neuralampmodelerclap";
 constexpr std::array<const char*, 3> kFeatures = {CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FEATURE_STEREO,
                                                   nullptr};
 constexpr std::array<char, 8> kStateMagic = {'N', 'A', 'M', 'C', 'L', 'A', 'P', '1'};
+constexpr uint32_t kGuiWidth = 420;
+constexpr uint32_t kGuiHeight = 120;
 
 const clap_plugin_descriptor_t kDescriptor = {
   CLAP_VERSION_INIT,
@@ -74,6 +84,34 @@ bool read_all(const clap_istream_t* stream, void* data, uint64_t size)
     read += static_cast<uint64_t>(result);
   }
   return true;
+}
+
+std::string trim_file_dialog_output(std::string text)
+{
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
+    text.pop_back();
+  return text;
+}
+
+std::string open_model_file_dialog()
+{
+  constexpr const char* command =
+      "if command -v zenity >/dev/null 2>&1; then "
+      "zenity --file-selection --title='Load NAM model' --file-filter='NAM models (*.nam) | *.nam'; "
+      "elif command -v kdialog >/dev/null 2>&1; then "
+      "kdialog --getopenfilename . '*.nam|NAM models (*.nam)'; "
+      "fi 2>/dev/null";
+
+  std::string result;
+  FILE* pipe = popen(command, "r");
+  if (!pipe)
+    return result;
+
+  std::array<char, 4096> buffer{};
+  while (fgets(buffer.data(), static_cast<int>(buffer.size()), pipe))
+    result += buffer.data();
+  pclose(pipe);
+  return trim_file_dialog_output(std::move(result));
 }
 
 void copy_stereo_passthrough(const clap_process_t* process)
@@ -118,6 +156,22 @@ public:
 
   ~Plugin()
   {
+#if defined(NAM_CLAP_ENABLE_X11_GUI)
+    stop_gui_thread();
+    {
+      std::lock_guard lock(gui_mutex_);
+      if (gui_window_)
+      {
+        XDestroyWindow(gui_display_, gui_window_);
+        gui_window_ = 0;
+      }
+      if (gui_display_)
+      {
+        XCloseDisplay(gui_display_);
+        gui_display_ = nullptr;
+      }
+    }
+#endif
     {
       std::lock_guard lock(mutex_);
       stopping_ = true;
@@ -204,6 +258,10 @@ private:
       return &audio_ports_extension_;
     if (std::strcmp(id, CLAP_EXT_STATE) == 0)
       return &state_extension_;
+#if defined(NAM_CLAP_ENABLE_X11_GUI)
+    if (std::strcmp(id, CLAP_EXT_GUI) == 0)
+      return &gui_extension_;
+#endif
     return nullptr;
   }
 
@@ -261,6 +319,129 @@ private:
     return true;
   }
 
+#if defined(NAM_CLAP_ENABLE_X11_GUI)
+  static bool CLAP_ABI gui_is_api_supported(const clap_plugin_t*, const char* api, bool is_floating)
+  {
+    return !is_floating && api && std::strcmp(api, CLAP_WINDOW_API_X11) == 0;
+  }
+
+  static bool CLAP_ABI gui_get_preferred_api(const clap_plugin_t*, const char** api, bool* is_floating)
+  {
+    if (!api || !is_floating)
+      return false;
+    *api = CLAP_WINDOW_API_X11;
+    *is_floating = false;
+    return true;
+  }
+
+  static bool CLAP_ABI gui_create(const clap_plugin_t* plugin, const char* api, bool is_floating)
+  {
+    if (!gui_is_api_supported(plugin, api, is_floating))
+      return false;
+
+    auto& p = self(plugin);
+    std::lock_guard lock(p.gui_mutex_);
+    if (p.gui_display_)
+      return true;
+
+    XInitThreads();
+    p.gui_display_ = XOpenDisplay(nullptr);
+    return p.gui_display_ != nullptr;
+  }
+
+  static void CLAP_ABI gui_destroy(const clap_plugin_t* plugin)
+  {
+    auto& p = self(plugin);
+    p.stop_gui_thread();
+
+    std::lock_guard lock(p.gui_mutex_);
+    if (p.gui_window_)
+    {
+      XDestroyWindow(p.gui_display_, p.gui_window_);
+      p.gui_window_ = 0;
+    }
+    if (p.gui_display_)
+    {
+      XCloseDisplay(p.gui_display_);
+      p.gui_display_ = nullptr;
+    }
+    p.gui_visible_ = false;
+  }
+
+  static bool CLAP_ABI gui_set_scale(const clap_plugin_t*, double) { return true; }
+
+  static bool CLAP_ABI gui_get_size(const clap_plugin_t*, uint32_t* width, uint32_t* height)
+  {
+    if (!width || !height)
+      return false;
+    *width = kGuiWidth;
+    *height = kGuiHeight;
+    return true;
+  }
+
+  static bool CLAP_ABI gui_can_resize(const clap_plugin_t*) { return false; }
+  static bool CLAP_ABI gui_get_resize_hints(const clap_plugin_t*, clap_gui_resize_hints_t*) { return false; }
+  static bool CLAP_ABI gui_adjust_size(const clap_plugin_t*, uint32_t*, uint32_t*) { return false; }
+  static bool CLAP_ABI gui_set_size(const clap_plugin_t*, uint32_t width, uint32_t height)
+  {
+    return width == kGuiWidth && height == kGuiHeight;
+  }
+
+  static bool CLAP_ABI gui_set_parent(const clap_plugin_t* plugin, const clap_window_t* window)
+  {
+    if (!window || !window->api || std::strcmp(window->api, CLAP_WINDOW_API_X11) != 0 || !window->x11)
+      return false;
+
+    auto& p = self(plugin);
+    std::lock_guard lock(p.gui_mutex_);
+    if (!p.gui_display_)
+      return false;
+    if (p.gui_window_)
+      XDestroyWindow(p.gui_display_, p.gui_window_);
+
+    const int screen = DefaultScreen(p.gui_display_);
+    p.gui_window_ = XCreateSimpleWindow(p.gui_display_, window->x11, 0, 0, kGuiWidth, kGuiHeight, 0,
+                                        BlackPixel(p.gui_display_, screen), WhitePixel(p.gui_display_, screen));
+    if (!p.gui_window_)
+      return false;
+
+    XSelectInput(p.gui_display_, p.gui_window_, ExposureMask | ButtonPressMask | StructureNotifyMask);
+    XStoreName(p.gui_display_, p.gui_window_, "NeuralAmpModelerClap");
+    XFlush(p.gui_display_);
+    return true;
+  }
+
+  static bool CLAP_ABI gui_set_transient(const clap_plugin_t*, const clap_window_t*) { return false; }
+  static void CLAP_ABI gui_suggest_title(const clap_plugin_t*, const char*) {}
+
+  static bool CLAP_ABI gui_show(const clap_plugin_t* plugin)
+  {
+    auto& p = self(plugin);
+    {
+      std::lock_guard lock(p.gui_mutex_);
+      if (!p.gui_display_ || !p.gui_window_)
+        return false;
+      XMapWindow(p.gui_display_, p.gui_window_);
+      XFlush(p.gui_display_);
+      p.gui_visible_ = true;
+    }
+    p.start_gui_thread();
+    return true;
+  }
+
+  static bool CLAP_ABI gui_hide(const clap_plugin_t* plugin)
+  {
+    auto& p = self(plugin);
+    std::lock_guard lock(p.gui_mutex_);
+    if (!p.gui_display_ || !p.gui_window_)
+      return false;
+    XUnmapWindow(p.gui_display_, p.gui_window_);
+    XFlush(p.gui_display_);
+    p.gui_visible_ = false;
+    return true;
+  }
+#endif
+
   void request_load_current_path()
   {
     {
@@ -270,6 +451,95 @@ private:
     }
     cv_.notify_one();
   }
+
+  void set_model_path(std::string path)
+  {
+    if (path.empty())
+      return;
+    {
+      std::lock_guard lock(mutex_);
+      model_path_ = std::move(path);
+      load_status_ = "loading";
+    }
+    request_load_current_path();
+  }
+
+#if defined(NAM_CLAP_ENABLE_X11_GUI)
+  void start_gui_thread()
+  {
+    if (gui_thread_.joinable())
+      return;
+    gui_stop_.store(false, std::memory_order_release);
+    gui_thread_ = std::thread(&Plugin::gui_loop, this);
+  }
+
+  void stop_gui_thread()
+  {
+    gui_stop_.store(true, std::memory_order_release);
+    if (gui_thread_.joinable())
+      gui_thread_.join();
+  }
+
+  void gui_loop()
+  {
+    while (!gui_stop_.load(std::memory_order_acquire))
+    {
+      bool choose_file = false;
+      {
+        std::lock_guard lock(gui_mutex_);
+        if (gui_display_ && gui_window_ && gui_visible_)
+        {
+          while (XPending(gui_display_) > 0)
+          {
+            XEvent event{};
+            XNextEvent(gui_display_, &event);
+            if (event.type == ButtonPress && event.xbutton.x >= 16 && event.xbutton.x <= 132 && event.xbutton.y >= 72
+                && event.xbutton.y <= 104)
+              choose_file = true;
+          }
+          draw_gui_locked();
+        }
+      }
+
+      if (choose_file)
+      {
+        const std::string path = open_model_file_dialog();
+        if (!path.empty())
+          set_model_path(path);
+      }
+
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
+
+  void draw_gui_locked()
+  {
+    std::string path;
+    std::string status;
+    {
+      std::lock_guard lock(mutex_);
+      path = model_path_.empty() ? "No model selected" : model_path_;
+      status = load_status_.empty() ? "idle" : load_status_;
+    }
+
+    const int screen = DefaultScreen(gui_display_);
+    GC gc = DefaultGC(gui_display_, screen);
+    XSetForeground(gui_display_, gc, WhitePixel(gui_display_, screen));
+    XFillRectangle(gui_display_, gui_window_, gc, 0, 0, kGuiWidth, kGuiHeight);
+    XSetForeground(gui_display_, gc, BlackPixel(gui_display_, screen));
+    constexpr const char* title = "NeuralAmpModelerClap";
+    XDrawString(gui_display_, gui_window_, gc, 16, 24, title, static_cast<int>(std::strlen(title)));
+
+    const std::string status_line = "Status: " + status;
+    const std::string path_line = "Model: " + path;
+    XDrawString(gui_display_, gui_window_, gc, 16, 46, status_line.c_str(), static_cast<int>(status_line.size()));
+    XDrawString(gui_display_, gui_window_, gc, 16, 64, path_line.c_str(), static_cast<int>(std::min<size_t>(path_line.size(), 70)));
+
+    XDrawRectangle(gui_display_, gui_window_, gc, 16, 72, 116, 32);
+    XDrawString(gui_display_, gui_window_, gc, 32, 93, "Load Model", 10);
+    XFlush(gui_display_);
+  }
+#endif
 
   void worker_loop()
   {
@@ -358,12 +628,41 @@ private:
   uint64_t worker_generation_ = 0;
   bool stopping_ = false;
 
+#if defined(NAM_CLAP_ENABLE_X11_GUI)
+  std::mutex gui_mutex_;
+  std::thread gui_thread_;
+  std::atomic_bool gui_stop_{false};
+  Display* gui_display_ = nullptr;
+  Window gui_window_ = 0;
+  bool gui_visible_ = false;
+#endif
+
   static const clap_plugin_audio_ports_t audio_ports_extension_;
   static const clap_plugin_state_t state_extension_;
+#if defined(NAM_CLAP_ENABLE_X11_GUI)
+  static const clap_plugin_gui_t gui_extension_;
+#endif
 };
 
 const clap_plugin_audio_ports_t Plugin::audio_ports_extension_ = {Plugin::audio_ports_count, Plugin::audio_ports_get};
 const clap_plugin_state_t Plugin::state_extension_ = {Plugin::state_save, Plugin::state_load};
+#if defined(NAM_CLAP_ENABLE_X11_GUI)
+const clap_plugin_gui_t Plugin::gui_extension_ = {Plugin::gui_is_api_supported,
+                                                  Plugin::gui_get_preferred_api,
+                                                  Plugin::gui_create,
+                                                  Plugin::gui_destroy,
+                                                  Plugin::gui_set_scale,
+                                                  Plugin::gui_get_size,
+                                                  Plugin::gui_can_resize,
+                                                  Plugin::gui_get_resize_hints,
+                                                  Plugin::gui_adjust_size,
+                                                  Plugin::gui_set_size,
+                                                  Plugin::gui_set_parent,
+                                                  Plugin::gui_set_transient,
+                                                  Plugin::gui_suggest_title,
+                                                  Plugin::gui_show,
+                                                  Plugin::gui_hide};
+#endif
 
 } // namespace
 

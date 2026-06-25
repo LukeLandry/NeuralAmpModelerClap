@@ -61,6 +61,7 @@ add_library(NeuralAmpModelerClap SHARED
   $<TARGET_OBJECTS:NAMCore>
 )
 target_compile_features(NeuralAmpModelerClap PRIVATE cxx_std_20)
+target_compile_definitions(NeuralAmpModelerClap PRIVATE NAM_SAMPLE_FLOAT)
 target_include_directories(NeuralAmpModelerClap PRIVATE
   src
   "${clap_SOURCE_DIR}/include"
@@ -71,6 +72,13 @@ target_include_directories(NeuralAmpModelerClap PRIVATE
 )
 find_package(Threads REQUIRED)
 target_link_libraries(NeuralAmpModelerClap PRIVATE Threads::Threads)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_package(X11 QUIET)
+  if(X11_FOUND)
+    target_compile_definitions(NeuralAmpModelerClap PRIVATE NAM_CLAP_ENABLE_X11_GUI)
+    target_link_libraries(NeuralAmpModelerClap PRIVATE X11::X11)
+  endif()
+endif()
 set_target_properties(NeuralAmpModelerClap PROPERTIES
   OUTPUT_NAME NeuralAmpModelerClap
   PREFIX ""
